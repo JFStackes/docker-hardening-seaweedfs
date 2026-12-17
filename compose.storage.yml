@@ -1,0 +1,11 @@
+# Example for the first volume server. Repeat on other services as needed.
+services:
+  volume:
+    labels:
+      org.jfstack.seaweedfs.storage-mount: ${SEAWEEDFS_VOLUME_MOUNT:-}
+    volumes:
+      - type: bind
+        source: ${SEAWEEDFS_VOLUME_PATH:?Set SEAWEEDFS_VOLUME_PATH before loading compose.storage.yml}
+        target: /data/filerldb2
+        bind:
+          create_host_path: false

@@ -1,1 +1,6 @@
 /.env
+/config/s3.json
+/config/.s3-*
+/storage/
+/compose.local.yml
+__pycache__/

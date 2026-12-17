@@ -1,40 +1,116 @@
 name: compose-hardening-seaweedfs
 
+x-seaweedfs: &seaweedfs
+  image: dhi.io/seaweedfs@sha256:9921bc8e3f8d5ec259c2f4b008a9cc8b68bd7a72938b06b88d0e7dd804491d54
+  user: "65532:65532"
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  tmpfs:
+    - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
+  restart: unless-stopped
+  stop_grace_period: 45s
+  logging:
+    driver: local
+  networks: [backend]
+
 services:
-  seaweedfs:
-    image: dhi.io/seaweedfs@sha256:9921bc8e3f8d5ec259c2f4b008a9cc8b68bd7a72938b06b88d0e7dd804491d54
+  master:
+    <<: *seaweedfs
     command:
       - -logtostderr=true
-      - server
-      - -dir=/data/filerldb2
-      - -ip=127.0.0.1
-      - -ip.bind=127.0.0.1
-      - -master.telemetry=false
-      - -s3
-      - -s3.ip.bind=0.0.0.0
-      - -s3.iam=false
-      - -s3.port.iceberg=0
-      - -s3.port.lance=0
-    environment:
-      AWS_ACCESS_KEY_ID: ${SEAWEEDFS_S3_ACCESS_KEY:?Define SEAWEEDFS_S3_ACCESS_KEY in .env}
-      AWS_SECRET_ACCESS_KEY: ${SEAWEEDFS_S3_SECRET_KEY:?Define SEAWEEDFS_S3_SECRET_KEY in .env}
-      WEED_LEVELDB2_DIR: /data/filerldb2/metadata
-    ports:
-      - "127.0.0.1:${SEAWEEDFS_S3_PORT:-8333}:8333"
+      - master
+      - -ip=master
+      - -ip.bind=0.0.0.0
+      - -port=9333
+      - -port.grpc=19333
+      - -peers=none
+      - -mdir=/data/filerldb2
+      - -telemetry=false
+      - -defaultReplication=${SEAWEEDFS_REPLICATION:-000}
     volumes:
-      # This directory is owned by UID 65532 in the pinned DHI image.
-      - seaweedfs-data:/data/filerldb2
-    tmpfs:
-      - /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
-    stop_grace_period: 45s
-    logging:
-      driver: local
+      - master-data:/data/filerldb2
+
+  volume:
+    <<: *seaweedfs
+    command:
+      - -logtostderr=true
+      - volume
+      - -ip=volume
+      - -ip.bind=0.0.0.0
+      - -port=8080
+      - -port.grpc=18080
+      - -master=master:9333
+      - -dir=/data/filerldb2
+      - -dataCenter=${SEAWEEDFS_VOLUME_DC:-dc1}
+      - -rack=${SEAWEEDFS_VOLUME_RACK:-rack1}
+      - -max=${SEAWEEDFS_VOLUME_MAX:-10}
+      - -minFreeSpace=${SEAWEEDFS_VOLUME_MIN_FREE:-1}
+    volumes:
+      - volume-data:/data/filerldb2
+    depends_on: [master]
+
+  filer:
+    <<: *seaweedfs
+    command:
+      - -logtostderr=true
+      - filer
+      - -ip=filer
+      - -ip.bind=0.0.0.0
+      - -port=8888
+      - -port.grpc=18888
+      - -master=master:9333
+      - -defaultReplicaPlacement=${SEAWEEDFS_REPLICATION:-000}
+      - -s3=false
+      - -iam=false
+    environment:
+      WEED_LEVELDB2_ENABLED: "true"
+      WEED_LEVELDB2_DIR: /data/filerldb2
+    volumes:
+      - filer-data:/data/filerldb2
+    depends_on: [master, volume]
+
+  s3:
+    <<: *seaweedfs
+    command:
+      - -logtostderr=true
+      - s3
+      - -ip=s3
+      - -ip.bind=0.0.0.0
+      - -port=8333
+      - -port.grpc=18333
+      - -filer=filer:8888
+      - -config=/run/seaweedfs/s3.json
+      - -iam=false
+      - -port.iceberg=0
+      - -port.lance=0
+      - -mq.broker=false
+      - -autoCreateBucket=false
+      - -preStopSeconds=5
+      - -externalUrl=${SEAWEEDFS_S3_EXTERNAL_URL:-}
+    ports:
+      - target: 8333
+        published: "${SEAWEEDFS_S3_PORT:-8333}"
+        host_ip: "${SEAWEEDFS_S3_BIND:-127.0.0.1}"
+        protocol: tcp
+    volumes:
+      - type: bind
+        source: ./config/s3.json
+        target: /run/seaweedfs/s3.json
+        read_only: true
+        bind:
+          create_host_path: false
+    networks: [backend, edge]
+    depends_on: [filer]
+
+networks:
+  backend:
+    internal: true
+  edge:
+    driver: bridge
 
 volumes:
-  seaweedfs-data:
+  # DHI owns /data/filerldb2 as UID/GID 65532. Each service gets its own volume.
+  master-data:
+  volume-data:
+  filer-data:

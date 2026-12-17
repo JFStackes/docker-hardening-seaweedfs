@@ -1,0 +1,25 @@
+{
+  "identities": [
+    {
+      "name": "example-admin",
+      "credentials": [
+        {"accessKey": "EXAMPLEADMINKEY", "secretKey": "EXAMPLE-ADMIN-SECRET-DO-NOT-USE"}
+      ],
+      "actions": ["Admin"]
+    },
+    {
+      "name": "example-writer",
+      "credentials": [
+        {"accessKey": "EXAMPLEWRITERKEY", "secretKey": "EXAMPLE-WRITER-SECRET-DO-NOT-USE"}
+      ],
+      "actions": ["Read:example-bucket", "Write:example-bucket", "List:example-bucket"]
+    },
+    {
+      "name": "example-reader",
+      "credentials": [
+        {"accessKey": "EXAMPLEREADERKEY", "secretKey": "EXAMPLE-READER-SECRET-DO-NOT-USE"}
+      ],
+      "actions": ["Read:example-bucket", "List:example-bucket"]
+    }
+  ]
+}

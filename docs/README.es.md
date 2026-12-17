@@ -1,28 +1,32 @@
 # SeaweedFS con Docker Hardened Images
 
-[English documentation](../README.md) · [Operación y verificación](deploy/README.md)
+[English documentation](../README.md) · [Almacenamiento, S3, replicación y operación](deploy/README.md) · [Licencias](deploy/README.md#licencias-y-redistribucion)
 
-SeaweedFS 4.58 de un solo nodo sobre Debian 13 con la [imagen endurecida de Docker fijada por digest](https://hub.docker.com/hardened-images/catalog/dhi/seaweedfs/images/seaweedfs%2Fdebian-13%2F4/sha256-9921bc8e3f8d5ec259c2f4b008a9cc8b68bd7a72938b06b88d0e7dd804491d54/specifications). El master, el servidor de volúmenes y el filer escuchan en el loopback del contenedor. S3 exige credenciales y se publica en `http://127.0.0.1:8333` por defecto. El despliegue usa HTTP en la interfaz de loopback del host y funciona en un solo nodo.
+Despliegue reutilizable de SeaweedFS 4.58 sobre Debian 13 mediante Docker Compose. Master, servidor de volúmenes, filer y pasarela S3 usan la misma [imagen endurecida de Docker fijada por digest](https://hub.docker.com/hardened-images/catalog/dhi/seaweedfs/images/seaweedfs%2Fdebian-13%2F4/sha256-9921bc8e3f8d5ec259c2f4b008a9cc8b68bd7a72938b06b88d0e7dd804491d54/specifications). El despliegue base usa un servidor de volúmenes, política `000` y almacenamiento gestionado por Docker separado para el master, LevelDB2 del filer y los datos. Solo se publica S3, por defecto en `http://127.0.0.1:8333`.
 
 ## Puesta en marcha
 
-Necesitas Docker Engine con Compose v2 o posterior, contenedores Linux y una cuenta de Docker con acceso a `dhi.io`. Ejecuta los comandos desde el directorio del proyecto. En Windows, usa `Copy-Item .env.example .env` en el primer paso.
+Necesitas Docker Engine 28 o posterior, Docker Compose v2 o posterior y contenedores Linux. La inicialización y la comprobación previa usan Python 3.8 o posterior en el host. La inicialización necesita `setfacl` del paquete `acl` si el lector del contenedor y el propietario del archivo tienen UID distintos en el host. Usa un sistema de archivos Linux, también si operas desde Windows con WSL.
 
-1. En la primera instalación, ejecuta `cp .env.example .env` y restringe los permisos del archivo, por ejemplo con `chmod 600 .env` en Linux. Asigna a `SEAWEEDFS_S3_ACCESS_KEY` y `SEAWEEDFS_S3_SECRET_KEY` dos valores generados de forma independiente. Puedes ejecutar `openssl rand -hex 20` para generar cada valor. Si el puerto 8333 está ocupado, cambia `SEAWEEDFS_S3_PORT`.
-2. Autentícate en el registro, descarga la imagen y levanta el servicio.
+Ejecuta desde la raíz del proyecto:
 
-   ```sh
-   docker login dhi.io
-   docker compose config --quiet
-   docker compose pull
-   docker compose up -d
-   curl --fail http://127.0.0.1:8333/readyz
-   ```
+```sh
+cp .env.example .env
+python3 scripts/configure.py init
+docker login dhi.io
+docker compose pull
+./deploy.sh start
+curl --fail http://127.0.0.1:8333/readyz
+```
 
-   Usa en la URL el puerto que hayas configurado. Si el servicio está arrancando, repite la comprobación o consulta `docker compose logs --tail=100 seaweedfs`.
+Copia `.env.example` únicamente en la primera instalación. La inicialización crea `config/s3.json` con una clave administrativa generada y conserva cualquier archivo existente. Crea los buckets explícitamente desde el cliente S3. En PowerShell usa `Copy-Item .env.example .env`, `./deploy.ps1 start` y `curl.exe` si está disponible. El [manual](deploy/README.md) cubre los permisos con user namespaces y SELinux, las identidades limitadas por bucket, la supervisión, los discos externos y los proxies.
 
-El volumen `seaweedfs-data` conserva los objetos y sus metadatos. Los scripts `deploy.sh` y `deploy.ps1` permiten operar el servicio. El [manual de operación](deploy/README.md) incluye la comprobación S3, el manejo de credenciales y el alcance de las copias de seguridad.
+## Ampliación
+
+- Añade `compose.volume-2.yml` junto a `docker-compose.yml` en `COMPOSE_FILE` para incorporar otro servidor con almacenamiento propio. Con `SEAWEEDFS_REPLICATION=001` se guardan dos copias en el mismo rack. Dos contenedores en un mismo host comparten ese dominio de fallo.
+- Añade `compose.storage.yml` para utilizar un directorio local, un disco dedicado o un sistema de archivos montado sobre iSCSI. Si usas un montaje dedicado, prepara un subdirectorio en ese sistema de archivos y deja vacío el punto de montaje subyacente. La comprobación previa valida el montaje declarado y Docker rechaza el arranque si el subdirectorio falta.
+- Las instalaciones all-in-one requieren una migración explícita. Consulta [migración y copias](deploy/README.md#migracion-y-copias-de-seguridad) antes de arrancar sobre un proyecto existente.
 
 ## Decisión de despliegue · 2026-12-17
 
-El proyecto adopta el modo integrado `weed server -s3` con LevelDB2 local. Ejecutar el master, el servidor de volúmenes, el filer y la pasarela en contenedores distintos añadiría descubrimiento de servicios y coordinación del arranque. La imagen DHI fijada ejecuta SeaweedFS con UID 65532 y asigna ese mismo usuario al directorio `/data/filerldb2`, por lo que Compose puede inicializar el volumen directamente desde la imagen. El código y la definición de la imagen indican licencia Apache-2.0. Se consultó la documentación de SeaweedFS y Compose mediante Context7 y se contrastaron los parámetros con el [código de SeaweedFS 4.58](https://github.com/seaweedfs/seaweedfs/blob/4.58/weed/command/server.go). Revisa esta decisión si necesitas alta disponibilidad o al cambiar el digest.
+El [Compose oficial de SeaweedFS 4.58](https://github.com/seaweedfs/seaweedfs/blob/4.58/docker/seaweedfs-compose.yml) establece los límites de los servicios y los parámetros de conexión. El proyecto reutiliza esos comandos, el digest DHI y los scripts de despliegue. Usa redes y volúmenes de Compose, comprobaciones en el host con la biblioteca estándar de Python y diagnósticos del CLI de SeaweedFS. La definición de DHI indica Apache-2.0 y UID/GID 65532. Revisa el contrato de la imagen y la recuperación al cambiar el digest o la topología de metadatos.
