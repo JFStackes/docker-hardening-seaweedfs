@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate private S3 credentials and check an effective Compose configuration."""
+"""Prepare local storage and private S3 credentials, or check a deployment."""
 
 import argparse
 from collections import Counter
@@ -170,63 +170,102 @@ def check_topology(services):
     return policy
 
 
-def check_storage(name, service):
-    mount_root = service.get("labels", {}).get(MOUNT_LABEL)
-    binds = [mount for mount in service.get("volumes", []) if mount["type"] == "bind"]
-    if not mount_root:
-        return
+def check_dedicated_mount(name, source, mount_root):
     root = Path(mount_root)
     if not root.is_absolute() or subprocess.run(["mountpoint", "-q", "--", str(root)]).returncode:
         raise ValueError(f"{name}: expected an active filesystem mount at {root}.")
     root = root.resolve()
     if root.stat().st_dev == Path("/").stat().st_dev:
         raise ValueError(f"{name}: {root} is on the system root filesystem.")
-    if not binds:
-        raise ValueError(f"{name}: a guarded mount requires a persistent bind source.")
-    for mount in binds:
-        source = Path(mount["source"]).resolve(strict=True)
-        if not source.is_dir() or root not in source.parents or source.stat().st_dev != root.stat().st_dev:
-            raise ValueError(f"{name}: bind an existing directory strictly below {root} on that filesystem.")
-        if mount.get("bind", {}).get("create_host_path", True):
-            raise ValueError(f"{name}: guarded binds require create_host_path: false.")
+    if not source.is_dir() or root not in source.parents or source.stat().st_dev != root.stat().st_dev:
+        raise ValueError(f"{name}: bind an existing directory strictly below {root} on that filesystem.")
+
+
+def local_directories_to_create(services, prepare=False):
+    local_root = ROOT / "storage"
+    used = []
+    missing = []
+    for name, service in services.items():
+        if name == "s3":
+            continue
+        mount_root = service.get("labels", {}).get(MOUNT_LABEL)
+        for mount in service.get("volumes", []):
+            if (mount["type"] != "bind" or mount.get("read_only")
+                    or mount.get("bind", {}).get("create_host_path", True)):
+                raise ValueError(f"{name}: use writable bind mounts with create_host_path: false for data.")
+            source = Path(mount["source"]).resolve()
+            if any(source == other or source in other.parents or other in source.parents for other in used):
+                raise ValueError(f"{name}: give each data mount its own non-overlapping storage directory.")
+            used.append(source)
+            if mount_root:
+                check_dedicated_mount(name, source, mount_root)
+            elif local_root not in source.parents:
+                raise ValueError(f"{name}: a data path outside ./storage requires its corresponding *_MOUNT value.")
+            elif not source.is_dir():
+                if not prepare or source.exists():
+                    raise ValueError(f"{name}: missing local data directory {source}. Run init first.")
+                missing.append(source)
+    return missing
+
+
+def create_local_directory(path, reader_uid):
+    try:
+        path.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        if path.is_dir() and not path.is_symlink():
+            return
+        raise
+    try:
+        if reader_uid != os.getuid():
+            subprocess.run(["setfacl", "-m", f"u:{reader_uid}:rwx", str(path)], check=True)
+    except (OSError, subprocess.CalledProcessError):
+        path.rmdir()
+        raise
+    print(f"Created {path.relative_to(ROOT)}.")
+
+
+def compose_services():
+    result = subprocess.run(["docker", "compose", "config", "--format", "json"],
+                            cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
+    return json.loads(result.stdout)["services"]
+
+
+def initialize_deployment(reader_uid):
+    if os.name != "posix":
+        raise ValueError("Initialize the deployment on the Linux host or in WSL.")
+    services = compose_services()
+    check_topology(services)
+    missing = local_directories_to_create(services, prepare=True)
+    if IDENTITIES.exists() or IDENTITIES.is_symlink():
+        load_identities(IDENTITIES)
+    else:
+        initialize(reader_uid)
+    for path in missing:
+        create_local_directory(path, reader_uid)
 
 
 def check():
-    result = subprocess.run(["docker", "compose", "config", "--format", "json"],
-                            cwd=ROOT, check=True, stdout=subprocess.PIPE, text=True)
-    model = json.loads(result.stdout)
-    services = model["services"]
+    services = compose_services()
     s3_mount = next(mount for mount in services["s3"]["volumes"] if mount["target"] == CONTAINER_IDENTITIES)
     if (s3_mount["type"] != "bind" or not s3_mount.get("read_only")
             or s3_mount.get("bind", {}).get("create_host_path", True)):
         raise ValueError("Mount the S3 identity file as a read-only bind without automatic path creation.")
     load_identities(Path(s3_mount["source"]))
     policy = check_topology(services)
-    used_storage = set()
-    for name, service in services.items():
-        check_storage(name, service)
-        for mount in service.get("volumes", []):
-            kind = mount["type"]
-            if mount.get("read_only") or kind not in {"bind", "volume"}:
-                continue
-            source = mount["source"]
-            storage = (kind, model["volumes"][source]["name"] if kind == "volume" else Path(source).resolve())
-            if storage in used_storage:
-                raise ValueError(f"{name}: give each data mount its own storage source.")
-            used_storage.add(storage)
+    local_directories_to_create(services)
     print(f"Compose, S3 identities and configured topology ({policy}) passed preflight.")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    initializer = commands.add_parser("init", help="Generate config/s3.json without overwriting existing keys")
+    initializer = commands.add_parser("init", help="Prepare active local directories and missing S3 identities")
     initializer.add_argument("--reader-uid", type=int, default=65532, help="Host UID mapped to container UID 65532")
-    commands.add_parser("check", help="Check the active Compose files and the S3 identity file")
+    commands.add_parser("check", help="Check the active Compose services, storage and S3 identity file")
     args = parser.parse_args()
     try:
         if args.action == "init":
-            initialize(args.reader_uid)
+            initialize_deployment(args.reader_uid)
         else:
             check()
     except FileNotFoundError as error:

@@ -14,6 +14,16 @@ x-seaweedfs: &seaweedfs
     driver: local
   networks: [backend]
 
+x-volume-server: &volume-server
+  <<: *seaweedfs
+  depends_on: [master]
+
+x-storage: &storage
+  type: bind
+  target: /data/filerldb2
+  bind:
+    create_host_path: false
+
 services:
   master:
     <<: *seaweedfs
@@ -28,11 +38,14 @@ services:
       - -mdir=/data/filerldb2
       - -telemetry=false
       - -defaultReplication=${SEAWEEDFS_REPLICATION:-000}
+    labels:
+      org.jfstack.seaweedfs.storage-mount: ${SEAWEEDFS_MASTER_MOUNT:-}
     volumes:
-      - master-data:/data/filerldb2
+      - <<: *storage
+        source: ${SEAWEEDFS_MASTER_PATH:-./storage/master}
 
   volume:
-    <<: *seaweedfs
+    <<: *volume-server
     command:
       - -logtostderr=true
       - volume
@@ -46,9 +59,33 @@ services:
       - -rack=${SEAWEEDFS_VOLUME_RACK:-rack1}
       - -max=${SEAWEEDFS_VOLUME_MAX:-10}
       - -minFreeSpace=${SEAWEEDFS_VOLUME_MIN_FREE:-1}
+    labels:
+      org.jfstack.seaweedfs.storage-mount: ${SEAWEEDFS_VOLUME_MOUNT:-}
     volumes:
-      - volume-data:/data/filerldb2
-    depends_on: [master]
+      - <<: *storage
+        source: ${SEAWEEDFS_VOLUME_PATH:-./storage/volume-1}
+
+  volume-2:
+    <<: *volume-server
+    profiles: [volume-2]
+    command:
+      - -logtostderr=true
+      - volume
+      - -ip=volume-2
+      - -ip.bind=0.0.0.0
+      - -port=8080
+      - -port.grpc=18080
+      - -master=master:9333
+      - -dir=/data/filerldb2
+      - -dataCenter=${SEAWEEDFS_VOLUME_2_DC:-dc1}
+      - -rack=${SEAWEEDFS_VOLUME_2_RACK:-rack1}
+      - -max=${SEAWEEDFS_VOLUME_2_MAX:-10}
+      - -minFreeSpace=${SEAWEEDFS_VOLUME_2_MIN_FREE:-1}
+    labels:
+      org.jfstack.seaweedfs.storage-mount: ${SEAWEEDFS_VOLUME_2_MOUNT:-}
+    volumes:
+      - <<: *storage
+        source: ${SEAWEEDFS_VOLUME_2_PATH:-./storage/volume-2}
 
   filer:
     <<: *seaweedfs
@@ -66,8 +103,11 @@ services:
     environment:
       WEED_LEVELDB2_ENABLED: "true"
       WEED_LEVELDB2_DIR: /data/filerldb2
+    labels:
+      org.jfstack.seaweedfs.storage-mount: ${SEAWEEDFS_FILER_MOUNT:-}
     volumes:
-      - filer-data:/data/filerldb2
+      - <<: *storage
+        source: ${SEAWEEDFS_FILER_PATH:-./storage/filer}
     depends_on: [master, volume]
 
   s3:
@@ -108,9 +148,3 @@ networks:
     internal: true
   edge:
     driver: bridge
-
-volumes:
-  # DHI owns /data/filerldb2 as UID/GID 65532. Each service gets its own volume.
-  master-data:
-  volume-data:
-  filer-data:
