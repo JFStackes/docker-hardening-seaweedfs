@@ -261,7 +261,7 @@ Detén el servicio para copiar de forma consistente los datos del master, del fi
 
 SeaweedFS 4.58 y la variante DHI Community referenciada se ofrecen bajo Apache-2.0. Esa imagen se descarga desde `dhi.io` mediante una cuenta Docker. El proxy opcional usa la imagen NGINX Unprivileged del registro de GitHub. Si en el futuro se distribuye una copia de las imágenes o de código licenciado, revisa los SBOM y las licencias de los paquetes incluidos, conserva los avisos y archivos de licencia aplicables y comprueba los requisitos de Apache-2.0, sección 4, para los componentes que la usan. Las condiciones del registro y de las variantes comerciales se consultan por separado. [Licencia de SeaweedFS 4.58](https://github.com/seaweedfs/seaweedfs/blob/4.58/LICENSE) · [Docker Hardened Images](https://docs.docker.com/dhi/) · [Distribución bajo Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0)
 
-El repositorio de JFStack carece de una licencia propia declarada para sus scripts y su configuración. La entrega a terceros está sujeta a la autorización de sus titulares y a las condiciones acordadas.
+Los scripts, la configuración y la documentación de este repositorio se distribuyen bajo la [licencia MIT](../../LICENSE). Esa licencia no cubre las imágenes de terceros, que conservan las suyas.
 
 ## Verificación
 
