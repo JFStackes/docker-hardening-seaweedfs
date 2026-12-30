@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare local storage and private S3 credentials, or check a deployment."""
+"""Prepare local storage and private SeaweedFS configuration, or check a deployment."""
 
 import argparse
 from collections import Counter
@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import secrets
+import ssl
 import stat
 import subprocess
 import tempfile
@@ -15,8 +16,16 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 IDENTITIES = ROOT / "config" / "s3.json"
+SECURITY_TEMPLATE = ROOT / "config" / "security.example.toml"
 CONTAINER_IDENTITIES = "/run/seaweedfs/s3.json"
+CONTAINER_SECURITY = "/etc/seaweedfs/security.toml"
+CONTAINER_DATA = "/data/filerldb2"
+NGINX_CONFIG = "/etc/nginx/nginx.conf"
+TLS_CERTIFICATE = "/etc/nginx/tls/server.crt"
+TLS_KEY = "/etc/nginx/tls/server.key"
 MOUNT_LABEL = "org.jfstack.seaweedfs.storage-mount"
+UID_LABEL = "org.jfstack.seaweedfs.host-uid"
+GID_LABEL = "org.jfstack.seaweedfs.host-gid"
 # Static action names from SeaweedFS 4.58 s3_constants/s3_actions.go.
 S3_ACTIONS = {
     "Admin", "Read", "ReadAcp", "Write", "WriteAcp", "List", "Tagging",
@@ -34,24 +43,69 @@ EXAMPLE_KEY = re.compile(
 )
 
 
-def initialize(reader_uid):
-    if os.name != "posix":
-        raise ValueError("Generate the identity file on the Linux host or in WSL.")
-    if IDENTITIES.exists() or IDENTITIES.is_symlink():
-        raise ValueError("config/s3.json already exists. Edit it to manage existing identities.")
+def write_private_file(path, content, reader_uid, prefix):
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", prefix=prefix, dir=path.parent) as output:
+        output.write(content)
+        output.flush()
+        if reader_uid != os.getuid():
+            subprocess.run(["setfacl", "-m", f"u:{reader_uid}:r--", output.name], check=True)
+        # Publish only if the destination is absent, even with concurrent initializers.
+        os.link(output.name, path)
+
+
+def initialize(reader_uid, path=None):
+    path = path if path is not None else IDENTITIES
+    if path.exists() or path.is_symlink():
+        raise ValueError(f"{path.name} already exists. Edit it to manage existing identities.")
     configuration = {"identities": [{
         "name": "admin",
         "credentials": [{"accessKey": secrets.token_hex(12), "secretKey": secrets.token_hex(24)}],
         "actions": ["Admin"],
     }]}
-    with tempfile.NamedTemporaryFile(mode="w", prefix=".s3-", dir=IDENTITIES.parent) as output:
-        json.dump(configuration, output, indent=2)
-        output.write("\n")
-        output.flush()
-        if reader_uid != os.getuid():
-            subprocess.run(["setfacl", "-m", f"u:{reader_uid}:r--", output.name], check=True)
-        os.link(output.name, IDENTITIES)
-    print("Created config/s3.json with an administrator identity.")
+    write_private_file(path, json.dumps(configuration, indent=2) + "\n", reader_uid, ".s3-")
+    print(f"Created {path.name} with an administrator identity.")
+
+
+def initialize_security(reader_uid, path):
+    template = SECURITY_TEMPLATE.read_text(encoding="utf-8")
+    content = template.replace('key = ""', f'key = "{secrets.token_hex(32)}"', 1)
+    validate_security(content)
+    write_private_file(path, content, reader_uid, ".security-")
+    print(f"Created {path.name} with an internal JWT signing key.")
+
+
+def validate_security(content):
+    # Accept the project template's TOML subset, including comments and either
+    # string quote style. Keep bootstrap compatible with Python 3.8 and offline.
+    content = content.replace("\r\n", "\n")
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f]", content):
+        raise ValueError("The internal JWT configuration contains invalid TOML characters.")
+    lines = [line.partition("#")[0].strip(" \t") for line in content.split("\n")]
+    lines = [line for line in lines if line]
+    fields = {}
+    if lines and lines.pop(0) == "[jwt.filer_signing]":
+        for line in lines:
+            name, _, value = line.partition("=")
+            name = name.strip(" \t")
+            if name in fields:
+                raise ValueError("The internal JWT configuration contains duplicate fields.")
+            fields[name] = value.strip(" \t")
+    if set(fields) != {"key", "expires_after_seconds"}:
+        raise ValueError("Use the minimal [jwt.filer_signing] configuration in security.example.toml.")
+    key = re.fullmatch(r"""(['"])([0-9a-fA-F]{64})\1""", fields["key"])
+    if key is None or int(key[2], 16) == 0:
+        raise ValueError("Configure an internal JWT key generated from 32 random bytes, encoded as hex.")
+    expiry = fields["expires_after_seconds"]
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", expiry) or int(expiry) > (2**63 - 1) // 10**9:
+        raise ValueError("Set the internal JWT expiry to a positive number of seconds.")
+
+
+def load_security(path):
+    check_config_file(path, private=True)
+    try:
+        validate_security(path.read_bytes().decode("utf-8"))
+    except UnicodeError as error:
+        raise ValueError("The internal JWT configuration must be valid UTF-8.") from error
 
 
 def unique_fields(pairs):
@@ -96,12 +150,20 @@ def check_key_pair(credential):
     return access, secret
 
 
-def load_identities(path):
+def check_config_file(path, private=False, label=None):
     mode = path.lstat().st_mode
     permissions = stat.S_IMODE(mode)
-    restricted = permissions & ~0o640 == 0 and bool(permissions & stat.S_IRUSR)
+    allowed = 0o640 if private else 0o644
+    restricted = permissions & ~allowed == 0 and bool(permissions & stat.S_IRUSR)
+    description = label or path.name
     if not stat.S_ISREG(mode) or (os.name == "posix" and not restricted):
-        raise ValueError("The S3 identity file must be a regular file with restrictive permissions.")
+        raise ValueError(f"{description} must be a regular file with restrictive permissions.")
+    if not os.access(path, os.R_OK):
+        raise ValueError(f"{description} must be readable by the operator.")
+
+
+def load_identities(path):
+    check_config_file(path, private=True, label="The S3 identity file")
     try:
         with path.open(encoding="utf-8") as source:
             configuration = json.load(source, object_pairs_hook=unique_fields)
@@ -181,30 +243,77 @@ def check_dedicated_mount(name, source, mount_root):
         raise ValueError(f"{name}: bind an existing directory strictly below {root} on that filesystem.")
 
 
-def local_directories_to_create(services, prepare=False):
+def required_bind(service_name, service, target, read_only):
+    mounts = [mount for mount in service.get("volumes", []) if mount["target"] == target]
+    if len(mounts) == 1:
+        mount = mounts[0]
+        if (mount["type"] == "bind" and mount.get("read_only", False) == read_only
+                and mount.get("bind", {}).get("create_host_path") is False):
+            return Path(mount["source"])
+    access = "read-only" if read_only else "writable"
+    raise ValueError(f"{service_name}: {target} needs a {access} bind with create_host_path: false.")
+
+
+def reader(service):
+    uid, gid = service["user"].split(":")
+    labels = service.get("labels", {})
+    ids = tuple(int(labels.get(label, default)) for label, default in ((UID_LABEL, uid), (GID_LABEL, gid)))
+    if any(not 0 <= number < 2**32 - 1 for number in ids):
+        raise ValueError("Mapped host UIDs and GIDs must be valid numeric IDs.")
+    return ids
+
+
+def check_reader_access(path, uid, gid, required):
+    metadata = path.stat()
+    acl = subprocess.run(["getfacl", "-acnEp", "--", str(path)], check=True,
+                         stdout=subprocess.PIPE, text=True)
+    entries = {}
+    for line in acl.stdout.splitlines():
+        if line:
+            kind, identifier, permissions = line.split(":")
+            entries[kind, identifier] = set(permissions)
+    mask = entries.get(("mask", ""), set("rwx"))
+    needed = set(required)
+    if uid == metadata.st_uid:
+        allowed = needed <= entries["user", ""]
+    elif ("user", str(uid)) in entries:
+        allowed = needed <= entries["user", str(uid)] & mask
+    else:
+        groups = []
+        if gid == metadata.st_gid:
+            groups.append(entries["group", ""])
+        if ("group", str(gid)) in entries:
+            groups.append(entries["group", str(gid)])
+        allowed = (any(needed <= permissions & mask for permissions in groups)
+                   if groups else needed <= entries["other", ""])
+    if not allowed:
+        raise ValueError(f"{path}: mapped UID:GID {uid}:{gid} needs {required} access.")
+
+
+def local_directories_to_create(services, prepare=False, reader_uid=None):
     local_root = ROOT / "storage"
     used = []
     missing = []
     for name, service in services.items():
-        if name == "s3":
+        if name in {"s3", "nginx"}:
             continue
         mount_root = service.get("labels", {}).get(MOUNT_LABEL)
-        for mount in service.get("volumes", []):
-            if (mount["type"] != "bind" or mount.get("read_only")
-                    or mount.get("bind", {}).get("create_host_path", True)):
-                raise ValueError(f"{name}: use writable bind mounts with create_host_path: false for data.")
-            source = Path(mount["source"]).resolve()
-            if any(source == other or source in other.parents or other in source.parents for other in used):
-                raise ValueError(f"{name}: give each data mount its own non-overlapping storage directory.")
-            used.append(source)
-            if mount_root:
-                check_dedicated_mount(name, source, mount_root)
-            elif local_root not in source.parents:
-                raise ValueError(f"{name}: a data path outside ./storage requires its corresponding *_MOUNT value.")
-            elif not source.is_dir():
-                if not prepare or source.exists():
-                    raise ValueError(f"{name}: missing local data directory {source}. Run init first.")
-                missing.append(source)
+        source = required_bind(name, service, CONTAINER_DATA, read_only=False).resolve()
+        if any(source == other or source in other.parents or other in source.parents for other in used):
+            raise ValueError(f"{name}: give each data mount its own non-overlapping storage directory.")
+        used.append(source)
+        if mount_root:
+            check_dedicated_mount(name, source, mount_root)
+        elif local_root not in source.parents:
+            raise ValueError(f"{name}: a data path outside ./storage requires its corresponding *_MOUNT value.")
+        uid, gid = reader(service)
+        uid = reader_uid if reader_uid is not None else uid
+        if source.is_dir():
+            check_reader_access(source, uid, gid, "rwx")
+        elif not prepare or source.exists():
+            raise ValueError(f"{name}: missing local data directory {source}. Run init first.")
+        else:
+            missing.append((source, uid))
     return missing
 
 
@@ -230,49 +339,87 @@ def compose_services():
     return json.loads(result.stdout)["services"]
 
 
-def initialize_deployment(reader_uid):
+def check_nginx(service):
+    targets = {NGINX_CONFIG, TLS_CERTIFICATE, TLS_KEY}
+    if set(service.get("networks", {})) != {"edge"} or {
+        mount["target"] for mount in service.get("volumes", [])
+    } != targets:
+        raise ValueError("Nginx must use only the edge network and its three configuration and TLS binds.")
+    uid, gid = reader(service)
+    paths = {}
+    for target in sorted(targets):
+        path = required_bind("nginx", service, target, read_only=True)
+        check_config_file(path, private=target == TLS_KEY)
+        check_reader_access(path, uid, gid, "r")
+        paths[target] = path
+    try:
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(paths[TLS_CERTIFICATE]), str(paths[TLS_KEY]), password="")
+    except ssl.SSLError as error:
+        raise ValueError("Nginx needs a valid PEM certificate chain and its matching, unencrypted PEM key.") from error
+
+
+def check_deployment(prepare=False, reader_uid=None, nginx_syntax=False):
     if os.name != "posix":
-        raise ValueError("Initialize the deployment on the Linux host or in WSL.")
+        raise ValueError("Run deployment preflight on the Linux host or in WSL.")
+    if reader_uid is not None and not 0 <= reader_uid < 2**32 - 1:
+        raise ValueError("The host reader UID must be a valid numeric ID.")
     services = compose_services()
-    check_topology(services)
-    missing = local_directories_to_create(services, prepare=True)
-    if IDENTITIES.exists() or IDENTITIES.is_symlink():
-        load_identities(IDENTITIES)
-    else:
-        initialize(reader_uid)
-    for path in missing:
-        create_local_directory(path, reader_uid)
-
-
-def check():
-    services = compose_services()
-    s3_mount = next(mount for mount in services["s3"]["volumes"] if mount["target"] == CONTAINER_IDENTITIES)
-    if (s3_mount["type"] != "bind" or not s3_mount.get("read_only")
-            or s3_mount.get("bind", {}).get("create_host_path", True)):
-        raise ValueError("Mount the S3 identity file as a read-only bind without automatic path creation.")
-    load_identities(Path(s3_mount["source"]))
     policy = check_topology(services)
-    local_directories_to_create(services)
-    print(f"Compose, S3 identities and configured topology ({policy}) passed preflight.")
+    missing = local_directories_to_create(services, prepare, reader_uid)
+    s3 = services["s3"]
+    filer = services["filer"]
+    identities = required_bind("s3", s3, CONTAINER_IDENTITIES, read_only=True)
+    security = required_bind("s3", s3, CONTAINER_SECURITY, read_only=True)
+    if required_bind("filer", filer, CONTAINER_SECURITY, read_only=True) != security:
+        raise ValueError("Filer and S3 must bind the same internal JWT configuration.")
+    if "nginx" in services:
+        check_nginx(services["nginx"])
+    s3_uid, s3_gid = reader(s3)
+    filer_uid, filer_gid = reader(filer)
+    if reader_uid is not None:
+        filer_uid = s3_uid = reader_uid
+    if prepare and not (identities.exists() or identities.is_symlink()):
+        initialize(s3_uid, identities)
+    load_identities(identities)
+    check_reader_access(identities, s3_uid, s3_gid, "r")
+    if prepare and not (security.exists() or security.is_symlink()):
+        if s3_uid != filer_uid:
+            raise ValueError("Use the same mapped host UID for Filer and S3 when generating security.toml.")
+        initialize_security(s3_uid, security)
+    load_security(security)
+    for uid, gid in {(s3_uid, s3_gid), (filer_uid, filer_gid)}:
+        check_reader_access(security, uid, gid, "r")
+    for path, uid in missing:
+        create_local_directory(path, uid)
+    if nginx_syntax and "nginx" in services:
+        subprocess.run(["docker", "compose", "run", "--rm", "--no-deps", "-T", "nginx", "-t"],
+                       cwd=ROOT, check=True)
+    profiles = ", ".join(name for name in ("volume-2", "nginx") if name in services) or "none"
+    print(f"Compose, configuration and storage passed preflight (profiles: {profiles}; replication: {policy}).")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
-    initializer = commands.add_parser("init", help="Prepare active local directories and missing S3 identities")
-    initializer.add_argument("--reader-uid", type=int, default=65532, help="Host UID mapped to container UID 65532")
-    commands.add_parser("check", help="Check the active Compose services, storage and S3 identity file")
+    initializer = commands.add_parser("init", help="Prepare active local directories and missing SeaweedFS secrets")
+    initializer.add_argument("--reader-uid", type=int, help="Override SEAWEEDFS_READER_UID for this init")
+    checker = commands.add_parser("check", help="Check active Compose services, storage and configuration files")
+    checker.add_argument("--nginx-syntax", action="store_true", help="Run nginx -t with the active service image")
     args = parser.parse_args()
     try:
         if args.action == "init":
-            initialize_deployment(args.reader_uid)
+            check_deployment(prepare=True, reader_uid=args.reader_uid)
         else:
-            check()
+            check_deployment(nginx_syntax=args.nginx_syntax)
     except FileNotFoundError as error:
-        parser.exit(1, f"Required path or tool missing: {error.filename}. Generate S3 credentials with init.\n")
+        parser.exit(1, f"Required path or tool missing: {error.filename}. Run init to prepare SeaweedFS files. "
+                    "For Nginx, install the TLS files before running init.\n")
+    except FileExistsError as error:
+        parser.exit(1, f"A configuration file already exists at {error.filename}. It was preserved.\n")
     except subprocess.CalledProcessError as error:
         parser.exit(error.returncode, f"{error.cmd[0]} failed. Check the preceding diagnostic.\n")
-    except (OSError, ValueError, KeyError, StopIteration) as error:
+    except (OSError, ValueError, KeyError) as error:
         parser.exit(1, f"Configuration check failed: {error}\n")
 
 

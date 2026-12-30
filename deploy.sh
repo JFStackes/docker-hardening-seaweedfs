@@ -7,7 +7,7 @@ case "${1:-}" in
   init) shift; exec python3 scripts/configure.py init "$@" ;;
   build) exec docker compose build ;;
   check) exec python3 scripts/configure.py check ;;
-  start) python3 scripts/configure.py check && exec docker compose up -d --build ;;
+  start) python3 scripts/configure.py check --nginx-syntax && exec docker compose up -d --no-build ;;
   stop) exec docker compose stop ;;
   restart) python3 scripts/configure.py check && exec docker compose restart ;;
   status|ps) exec docker compose ps ;;

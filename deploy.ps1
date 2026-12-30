@@ -2,7 +2,7 @@ param(
     [Parameter(Mandatory = $true, Position = 0)]
     [ValidateSet('init', 'check', 'build', 'start', 'stop', 'restart', 'status', 'ps', 'logs', 'delete')]
     [string] $Action,
-    [int] $ReaderUid = 65532
+    [Nullable[int]] $ReaderUid
 )
 
 $ErrorActionPreference = 'Stop'
@@ -12,15 +12,19 @@ try {
         $python = Get-Command python3 -ErrorAction SilentlyContinue
         if (-not $python) { $python = Get-Command python }
         if ($Action -eq 'init') {
-            & $python scripts/configure.py init --reader-uid $ReaderUid
+            $initArgs = @('scripts/configure.py', 'init')
+            if ($null -ne $ReaderUid) { $initArgs += @('--reader-uid', $ReaderUid) }
+            & $python @initArgs
             exit $LASTEXITCODE
         }
-        & $python scripts/configure.py check
+        $checkArgs = @('scripts/configure.py', 'check')
+        if ($Action -eq 'start') { $checkArgs += '--nginx-syntax' }
+        & $python @checkArgs
         if ($LASTEXITCODE -ne 0 -or $Action -eq 'check') { exit $LASTEXITCODE }
     }
     switch ($Action) {
         'build'   { docker compose build }
-        'start'   { docker compose up -d --build }
+        'start'   { docker compose up -d --no-build }
         'stop'    { docker compose stop }
         'restart' { docker compose restart }
         'status'  { docker compose ps }

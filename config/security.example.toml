@@ -1,0 +1,4 @@
+# Run the deployment initializer to create security.toml with its own key.
+[jwt.filer_signing]
+key = ""
+expires_after_seconds = 10

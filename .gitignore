@@ -1,6 +1,9 @@
 /.env
 /config/s3.json
 /config/.s3-*
+/config/security.toml
+/config/.security-*
+/config/tls/
 /storage/
 /compose.local.yml
 __pycache__/
